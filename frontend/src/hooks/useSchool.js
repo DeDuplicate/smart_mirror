@@ -26,6 +26,15 @@ const REFRESH_INTERVAL = 2 * 60 * 1000;
 export const PACKED_SUFFIX = '::__packed__';
 export const packedKey = (subject) => `${subject}${PACKED_SUFFIX}`;
 
+// The checklist is what to pack for school, so from 12:00 it already shows the next day.
+// The day therefore changes at noon, not midnight (it is the same day either side of 00:00).
+export const SWITCH_HOUR = 12;
+export function schoolDay(now = new Date()) {
+  const day = new Date(now);
+  if (day.getHours() >= SWITCH_HOUR) day.setDate(day.getDate() + 1);
+  return day;
+}
+
 function applyToggle(prev, personId, itemKey, checked) {
   if (!prev) return prev;
   const isSubject = itemKey.endsWith(PACKED_SUFFIX);
@@ -65,7 +74,7 @@ export default function useSchool() {
 
   const fetchToday = useCallback(async () => {
     try {
-      const data = await fetchApi(`/api/school/today?date=${toLocalDateKey(new Date())}`);
+      const data = await fetchApi(`/api/school/today?date=${toLocalDateKey(schoolDay())}`);
       setToday(data);
       setError(null);
     } catch (err) {
@@ -98,8 +107,16 @@ export default function useSchool() {
   // ── Initial fetch + polling + live socket updates ──────────────────────
   useEffect(() => {
     refetch();
-    // Polling also rolls the checklist over at midnight without a reload.
+    // Polling is the fallback; the switch itself is timed so it lands at 12:00, not up to 2 minutes later.
     intervalRef.current = setInterval(refetch, REFRESH_INTERVAL);
+    let noonTimer;
+    const scheduleNoon = () => {
+      const next = new Date();
+      next.setHours(SWITCH_HOUR, 0, 1, 0); // one second past, so the clock has certainly crossed the hour
+      if (next <= new Date()) next.setDate(next.getDate() + 1);
+      noonTimer = setTimeout(() => { refetch(); scheduleNoon(); }, next - new Date());
+    };
+    scheduleNoon();
 
     const s = getSocket();
     const onUpdated = () => refetch();
@@ -114,6 +131,7 @@ export default function useSchool() {
 
     return () => {
       clearInterval(intervalRef.current);
+      clearTimeout(noonTimer);
       s.off('school:updated', onUpdated);
       s.off('school:checklist-updated', onChecklist);
     };
@@ -122,7 +140,7 @@ export default function useSchool() {
   // ── Toggle one checklist item (optimistic) ─────────────────────────────
   const toggleItem = useCallback(
     async (personId, itemKey, checked) => {
-      const date = today?.date || toLocalDateKey(new Date());
+      const date = today?.date || toLocalDateKey(schoolDay());
       setToday((prev) => applyToggle(prev, personId, itemKey, checked));
       try {
         await fetchApi('/api/school/checklist/toggle', {

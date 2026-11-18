@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useMemo } from 'react';
 import t from '../../i18n/he.json';
 import { TasksSkeleton } from '../Skeleton.jsx';
 import useSchool, { packedKey } from '../../hooks/useSchool.js';
+import { toLocalDateKey } from '../../hooks/useCalendar.js';
 import CelebrationAnimation from '../CelebrationAnimation.jsx';
 
 // ─── Icons ─────────────────────────────────────────────────────────────────
@@ -125,7 +126,7 @@ function SubjectHeader({ subject, personColor, onToggle }) {
 
 // ─── Person column ─────────────────────────────────────────────────────────
 
-function PersonColumn({ person, avatar, onToggleItem }) {
+function PersonColumn({ person, avatar, onToggleItem, emptyText }) {
   const columnRef = useRef(null);
   const [celebrating, setCelebrating] = useState(false);
 
@@ -199,7 +200,7 @@ function PersonColumn({ person, avatar, onToggleItem }) {
       <div className="flex-1 ph:flex-none ph:overflow-visible overflow-y-auto px-3 pb-3 flex flex-col gap-3">
         {person.subjects.length === 0 && (
           <div className="flex items-center justify-center py-8 text-sm text-[var(--tm)]">
-            {t.school.noSchoolToday}
+            {emptyText}
           </div>
         )}
         {person.subjects.map((sub, idx) => (
@@ -248,7 +249,11 @@ export default function SchoolPage() {
   );
 
   const todayPeople = (today?.people || []).filter((p) => hasScheduleConfigured(p.personId));
-  const dayName = t.topBar.daysLong[new Date().getDay()];
+  // The page shows the school day (tomorrow from 12:00), so name it from the data's date, not from the clock.
+  const shownDate = today?.date || toLocalDateKey(new Date());
+  const isTomorrow = shownDate !== toLocalDateKey(new Date());
+  const dayName = t.topBar.daysLong[new Date(`${shownDate}T12:00:00`).getDay()];
+  const noSchoolText = isTomorrow ? t.school.noSchoolTomorrow : t.school.noSchoolToday;
 
   if (loading) return <TasksSkeleton />;
 
@@ -282,7 +287,7 @@ export default function SchoolPage() {
   return (
     <div className="flex flex-col h-full ph:p-3 p-4 gap-3">
       <div className="flex items-center justify-between px-2">
-        <h2 className="text-lg font-bold text-[var(--tp)]">{t.school.title}</h2>
+        <h2 className="text-lg font-bold text-[var(--tp)]">{isTomorrow ? t.school.titleTomorrow : t.school.title}</h2>
         <span className="text-sm font-medium text-[var(--ts)]">{dayName}</span>
       </div>
 
@@ -290,7 +295,7 @@ export default function SchoolPage() {
         <div className="flex-1 flex items-center justify-center">
           <div className="text-center">
             <p className="text-5xl mb-3">🎒</p>
-            <p className="text-lg text-[var(--ts)]">{t.school.noSchoolToday}</p>
+            <p className="text-lg text-[var(--ts)]">{noSchoolText}</p>
             <p className="text-sm text-[var(--tm)] mt-1">{t.school.noSchedule}</p>
           </div>
         </div>
@@ -302,6 +307,7 @@ export default function SchoolPage() {
               person={person}
               avatar={avatarById[String(person.personId)]}
               onToggleItem={toggleItem}
+              emptyText={noSchoolText}
             />
           ))}
         </div>
