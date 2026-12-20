@@ -11,6 +11,10 @@ const EMBED_BLOCKED = new Set([101, 150, 153]);
 // 1 sample of silence. Playing it inside the tap that starts a song "unlocks" the element, so
 // iOS lets it start the real stream later, after the Pi has finished converting the track.
 const SILENCE = 'data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA';
+// The mirror keeps one page open for weeks, and a YouTube iframe that old goes stale: it refused
+// every song with "This video is unavailable, error 152 - 18" after 17 days, while a freshly built
+// player played the same video. An error from a player older than this rebuilds it and retries once.
+const STALE_PLAYER_MS = 30 * 60 * 1000;
 
 function disableCaptions(player) {
   if (!player) return;
@@ -135,6 +139,8 @@ export default function useYoutubePlayer({ onEnded, onError, onEmbedBlocked, ini
   useEffect(() => {
     let cancelled = false;
     let volumeTimer = 0;
+    let builtAt = 0;
+    let retryId = null;
 
     const syncVolume = (player) => {
       applyVolume(player, volumeRef.current);
@@ -142,13 +148,13 @@ export default function useYoutubePlayer({ onEnded, onError, onEmbedBlocked, ini
       volumeTimer = window.setTimeout(() => applyVolume(player, volumeRef.current), 150);
     };
 
-    loadYouTubeApi()
-      .then((YT) => {
-        if (cancelled || playerRef.current || !containerNodeRef.current) return;
-        const mount = document.createElement('div');
-        mount.style.cssText = 'width:100%;height:100%;';
-        containerNodeRef.current.replaceChildren(mount);
-        playerRef.current = new YT.Player(mount, {
+    const build = (YT) => {
+      try { playerRef.current?.destroy?.(); } catch { /* ignore */ }
+      const mount = document.createElement('div');
+      mount.style.cssText = 'width:100%;height:100%;';
+      containerNodeRef.current.replaceChildren(mount);
+      builtAt = Date.now();
+      playerRef.current = new YT.Player(mount, {
           width: '100%',
           height: '100%',
           playerVars: {
@@ -169,6 +175,9 @@ export default function useYoutubePlayer({ onEnded, onError, onEmbedBlocked, ini
               disableCaptions(event.target);
               fitPlayer(event.target);
               syncVolume(event.target);
+              // Rebuilt after a stale-player error: retry that track, unless another one was picked meanwhile.
+              if (retryId && retryId === videoIdRef.current) event.target.loadVideoById(retryId);
+              retryId = null;
               if (!cancelled) setReady(true);
             },
             onStateChange: (event) => {
@@ -193,6 +202,13 @@ export default function useYoutubePlayer({ onEnded, onError, onEmbedBlocked, ini
             onError: (event) => {
               setPlaying(false);
               const id = videoIdRef.current;
+              // A fresh player's error is real; an old one's may just be staleness. Rebuild once and
+              // retry: the new player's builtAt is fresh, so a genuine error falls through below next time.
+              if (id && Date.now() - builtAt > STALE_PLAYER_MS) {
+                retryId = id;
+                build(YT);
+                return;
+              }
               if (IS_PHONE && EMBED_BLOCKED.has(event.data) && id && onEmbedBlockedRef.current) {
                 playAudio(id).catch(() => onErrorRef.current?.(event.data));
                 return;
@@ -201,6 +217,12 @@ export default function useYoutubePlayer({ onEnded, onError, onEmbedBlocked, ini
             },
           },
         });
+    };
+
+    loadYouTubeApi()
+      .then((YT) => {
+        if (cancelled || playerRef.current || !containerNodeRef.current) return;
+        build(YT);
       })
       .catch((err) => {
         console.error('[music] YouTube API:', err);
