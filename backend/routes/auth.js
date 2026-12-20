@@ -147,8 +147,16 @@ function frontendReturnUrl(req, query) {
  * window via the Socket.io "auth:*:linked" event, not this page — this is
  * just a friendly confirmation for the tiny popup itself.
  */
-function renderPopupResultPage({ success, title, message, continueUrl = '/' }) {
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+function renderPopupResultPage({ success, title: rawTitle, message: rawMessage, continueUrl = '/' }) {
   const color = success ? '#2ab58a' : '#e0625a';
+  // Callers pass provider-supplied text (?error=, an email). Unescaped, a crafted
+  // callback link ran script on the mirror's own origin, with its whole API.
+  const title = escapeHtml(rawTitle);
+  const message = escapeHtml(rawMessage);
+  const continueJs = JSON.stringify(String(continueUrl)).replace(/</g, '\\u003c');
   return `<!DOCTYPE html>
 <html lang="he" dir="rtl">
 <head>
@@ -176,7 +184,7 @@ function renderPopupResultPage({ success, title, message, continueUrl = '/' }) {
         window.close();
         return;
       }
-      window.location.replace(${JSON.stringify(continueUrl)});
+      window.location.replace(${continueJs});
     }, ${success ? 1200 : 2500});
   </script>
 </body>
@@ -626,13 +634,13 @@ router.get('/google/callback', async (req, res) => {
   } catch { /* falls through to the expired check */ }
   const pending = nonce ? getPending(nonce) : null;
 
-  if (req.query.error) {
-    logger.warn('Google OAuth error: %s', req.query.error);
-    return fail(400, String(req.query.error));
-  }
   // Single-use and only for codes this mirror asked for (login CSRF).
   if (!pending) return fail(400, 'הקוד פג תוקף. צרו קוד חדש במראה.');
   pendingGoogle.delete(nonce);
+  if (req.query.error) {
+    logger.warn('Google OAuth error: %s', String(req.query.error).slice(0, 200));
+    return fail(400, req.query.error === 'access_denied' ? 'ההרשאה לא אושרה' : 'Google החזירה שגיאה');
+  }
 
   try {
     const { clientId, clientSecret } = getGoogleCredentials(db);
