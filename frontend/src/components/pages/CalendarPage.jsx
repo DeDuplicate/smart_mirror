@@ -357,7 +357,7 @@ function EventDetailPopup({ event, onClose, onEdit, onDelete }) {
             </div>
           )}
 
-          {event.source === 'local' ? (
+          {event.source === 'local' || event.editable ? (
             <div className="flex gap-2">
               <button
                 onClick={() => { handleClose(); onEdit?.(event); }}

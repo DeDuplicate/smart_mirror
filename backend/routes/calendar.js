@@ -509,6 +509,203 @@ function emitCalendarUpdated(req) {
   if (io) io.emit('calendar:updated');
 }
 
+// ---------------------------------------------------------------------------
+// Google Calendar, two-way. Accounts are linked in routes/auth.js. Which
+// calendars the mirror shows is the googleCalendars setting
+// ([{ account, id, name, color, writable }]); new events go to the calendar the
+// editor picked, else the googleDefaultCalendar setting ("<account>|<calendarId>",
+// '' = the mirror's own local calendar). iCal feeds stay as the read-only option.
+// ---------------------------------------------------------------------------
+const auth = require('./auth');
+
+const GCAL_API = 'https://www.googleapis.com/calendar/v3';
+const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+function readSetting(db, key) {
+  return db.prepare('SELECT value FROM config WHERE key = ?').get(key)?.value ?? '';
+}
+
+function selectedGoogleCalendars(db) {
+  try {
+    const cals = JSON.parse(readSetting(db, 'googleCalendars') || '[]');
+    return Array.isArray(cals) ? cals : [];
+  } catch {
+    return [];
+  }
+}
+
+function googleCalendarFor(db, account, calendarId) {
+  return (
+    selectedGoogleCalendars(db).find((c) => c.account === account && c.id === calendarId) ||
+    { account, id: calendarId, name: 'Google', color: 'mint', writable: true }
+  );
+}
+
+async function gcal(db, logger, account, path, { method = 'GET', body } = {}) {
+  const token = await auth.getValidGoogleToken(db, account, logger);
+  const res = await fetch(GCAL_API + path, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(15000),
+  });
+  // 410 on a delete: already gone on Google's side, which is what was wanted.
+  if (res.status === 204 || (method === 'DELETE' && res.status === 410)) return null;
+  if (!res.ok) throw new Error(`Google Calendar ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
+// The event's home rides in its id, so PATCH/DELETE /events/:id need no lookup.
+function googleEventId(account, calendarId, eventId) {
+  return 'g:' + Buffer.from(JSON.stringify([account, calendarId, eventId])).toString('base64url');
+}
+
+function parseGoogleEventId(id) {
+  if (!String(id).startsWith('g:')) return null;
+  try {
+    const [account, calendarId, eventId] = JSON.parse(Buffer.from(id.slice(2), 'base64url').toString());
+    return account && calendarId && eventId ? { account, calendarId, eventId } : null;
+  } catch {
+    return null;
+  }
+}
+
+function fromGoogle(ev, cal) {
+  const allDay = Boolean(ev.start?.date);
+  const title = ev.summary || '(No title)';
+  return {
+    id: googleEventId(cal.account, cal.id, ev.id),
+    title,
+    summary: title,
+    description: ev.description || '',
+    location: ev.location || '',
+    start: allDay ? ev.start.date : ev.start?.dateTime,
+    end: allDay ? ev.end?.date : ev.end?.dateTime,
+    allDay,
+    calendar: cal.name,
+    color: normalizeColor(ev.extendedProperties?.private?.mirrorColor || cal.color),
+    source: 'google',
+    editable: Boolean(cal.writable),
+  };
+}
+
+function nextDayKey(key) {
+  const d = new Date(`${key}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Editor fields (validateEventBody output) -> Google event body. A PATCH merges
+ * nested objects, so switching between timed and all-day must null the other form.
+ */
+function toGoogle(ev, { patch = false } = {}) {
+  const clear = patch ? null : undefined;
+  const body = {};
+  if (ev.title !== undefined) body.summary = ev.title;
+  if (ev.description !== undefined) body.description = ev.description;
+  if (ev.location !== undefined) body.location = ev.location;
+  if (ev.color !== undefined) body.extendedProperties = { private: { mirrorColor: ev.color } };
+  if (ev.start !== undefined) {
+    if (ev.allDay) {
+      const start = ev.start.slice(0, 10);
+      let end = String(ev.end || ev.start).slice(0, 10);
+      if (end <= start) end = nextDayKey(start); // all-day end is exclusive and must be later
+      body.start = { date: start, dateTime: clear, timeZone: clear };
+      body.end = { date: end, dateTime: clear, timeZone: clear };
+    } else {
+      body.start = { dateTime: ev.start, timeZone: TIME_ZONE, date: clear };
+      body.end = { dateTime: ev.end || ev.start, timeZone: TIME_ZONE, date: clear };
+    }
+  }
+  return body;
+}
+
+/** PATCH or DELETE one Google event and answer the request. Never rejects. */
+async function writeGoogleEvent(req, res, g, method, body) {
+  const db = req.app.locals.db;
+  const logger = req.app.locals.logger;
+  try {
+    const path = `/calendars/${encodeURIComponent(g.calendarId)}/events/${encodeURIComponent(g.eventId)}`;
+    const data = await gcal(db, logger, g.account, path, { method, body });
+    emitCalendarUpdated(req);
+    if (method === 'DELETE') return res.json({ ok: true });
+    res.json(fromGoogle(data, googleCalendarFor(db, g.account, g.calendarId)));
+  } catch (err) {
+    logger.error('Google event %s failed: %s', method, err.message);
+    res.status(502).json({ error: 'Google Calendar refused the change' });
+  }
+}
+
+// GET /api/calendar/google?start=&end=
+router.get('/google', async (req, res) => {
+  const db = req.app.locals.db;
+  const logger = req.app.locals.logger;
+  const timeMin = new Date(req.query.start || Date.now());
+  const timeMax = new Date(req.query.end || Date.now() + 7 * 24 * 60 * 60 * 1000);
+  if (Number.isNaN(timeMin.getTime()) || Number.isNaN(timeMax.getTime())) {
+    return res.status(400).json({ error: 'Invalid start or end' });
+  }
+
+  try {
+    const linked = new Set(auth.getAccountsByProvider(db, 'google').map((a) => a.email));
+    const cals = selectedGoogleCalendars(db).filter((c) => linked.has(c.account));
+    const lists = await Promise.all(
+      cals.map(async (cal) => {
+        const cacheKey = `google:${cal.account}:${cal.id}:${timeMin.toISOString()}:${timeMax.toISOString()}`;
+        try {
+          const q = new URLSearchParams({
+            timeMin: timeMin.toISOString(),
+            timeMax: timeMax.toISOString(),
+            singleEvents: 'true', // recurring events arrive expanded, each instance editable
+            orderBy: 'startTime',
+            maxResults: '2500', // ponytail: one page per calendar; a 6-week range never nears it
+          });
+          const data = await gcal(db, logger, cal.account, `/calendars/${encodeURIComponent(cal.id)}/events?${q}`);
+          const events = (data.items || []).filter((e) => e.status !== 'cancelled').map((e) => fromGoogle(e, cal));
+          setCache(db, cacheKey, events);
+          return events;
+        } catch (err) {
+          // Offline or Google down: keep showing (and reminding about) the last good copy.
+          logger.warn('Google calendar "%s" fetch failed: %s', cal.name, err.message);
+          return getCached(db, cacheKey, Infinity) || [];
+        }
+      })
+    );
+    const events = lists.flat().sort((a, b) => new Date(a.start) - new Date(b.start));
+    res.json({ events, source: 'google' });
+  } catch (err) {
+    logger.error('Google calendar fetch error: %s', err.message);
+    res.status(500).json({ error: 'Failed to fetch Google Calendar events' });
+  }
+});
+
+// GET /api/calendar/google/calendars — every calendar each linked account can see
+router.get('/google/calendars', async (req, res) => {
+  const db = req.app.locals.db;
+  const logger = req.app.locals.logger;
+  const accounts = await Promise.all(
+    auth.getAccountsByProvider(db, 'google').map(async ({ email }) => {
+      try {
+        const data = await gcal(db, logger, email, '/users/me/calendarList?minAccessRole=reader');
+        return {
+          email,
+          calendars: (data.items || []).map((c) => ({
+            id: c.id,
+            name: c.summaryOverride || c.summary,
+            writable: c.accessRole === 'owner' || c.accessRole === 'writer',
+            primary: Boolean(c.primary),
+          })),
+        };
+      } catch (err) {
+        logger.warn('Google calendar list for %s failed: %s', email, err.message);
+        return { email, calendars: [], error: err.message, needsReconnect: err.code === 'reauth' };
+      }
+    })
+  );
+  res.json({ accounts });
+});
+
 // GET /api/calendar/events?start=&end=
 router.get('/events', (req, res) => {
   const db = req.app.locals.db;
@@ -537,11 +734,30 @@ router.get('/events', (req, res) => {
 });
 
 // POST /api/calendar/events
-router.post('/events', (req, res) => {
+router.post('/events', async (req, res) => {
   const db = req.app.locals.db;
   const logger = req.app.locals.logger;
   const parsed = validateEventBody(req.body || {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+  // "<account>|<calendarId>" -> that Google calendar; anything else -> local.
+  const target = String(req.body.calendar ?? readSetting(db, 'googleDefaultCalendar'));
+  const [account, calendarId] = target.split('|');
+  const cal = calendarId && selectedGoogleCalendars(db).find((c) => c.account === account && c.id === calendarId);
+  if (cal) {
+    try {
+      const created = await gcal(db, logger, account, `/calendars/${encodeURIComponent(calendarId)}/events`, {
+        method: 'POST',
+        body: toGoogle(parsed.value),
+      });
+      logger.info('Google event created in %s', cal.name);
+      emitCalendarUpdated(req);
+      return res.status(201).json(fromGoogle(created, cal));
+    } catch (err) {
+      logger.error('Google event create failed: %s', err.message);
+      return res.status(502).json({ error: 'Google Calendar refused the event' });
+    }
+  }
 
   try {
     const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -577,11 +793,14 @@ router.patch('/events/:id', (req, res) => {
   const logger = req.app.locals.logger;
   const id = req.params.id;
 
-  const existing = db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
-  if (!existing) return res.status(404).json({ error: 'Event not found' });
-
   const parsed = validateEventBody(req.body || {}, { partial: true });
   if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+  const g = parseGoogleEventId(id);
+  if (g) return writeGoogleEvent(req, res, g, 'PATCH', toGoogle(parsed.value, { patch: true }));
+
+  const existing = db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Event not found' });
 
   try {
     const next = {
@@ -627,6 +846,9 @@ router.delete('/events/:id', (req, res) => {
   const db = req.app.locals.db;
   const logger = req.app.locals.logger;
   const id = req.params.id;
+
+  const g = parseGoogleEventId(id);
+  if (g) return writeGoogleEvent(req, res, g, 'DELETE');
 
   try {
     const result = db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id);

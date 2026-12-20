@@ -16,7 +16,7 @@ A beautiful, touch-enabled family dashboard for Raspberry Pi (or any small PC) �
 
 | Tab | Description |
 |-----|-------------|
-| :calendar: **Calendar** | Day / week / month views (Israeli Sun–Thu week) with Google Calendar ICS sync, local event editor, color-coded events, upcoming-events sidebar with explicit day labels, pull-to-refresh |
+| :calendar: **Calendar** | Day / week / month views (Israeli Sun–Thu week) with two-way Google Calendar sync (sign in from a phone by QR; add/edit/delete goes back to Google) or read-only iCal feeds, local event editor, color-coded events, upcoming-events sidebar with explicit day labels, pull-to-refresh |
 | :white_check_mark: **Tasks** | Kanban board with drag-and-drop, subtasks, priorities, due dates |
 | :star: **Chores** | Per-person columns with progress rings, celebration animations & sounds, family photos |
 | :books: **School** | Weekly timetable per child plus a "what to bring today" checklist — tick off each subject once it's packed |

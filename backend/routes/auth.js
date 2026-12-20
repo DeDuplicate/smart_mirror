@@ -447,6 +447,261 @@ router.delete('/spotify', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Google OAuth (Calendar two-way sync)
+//
+// Google only redirects to https on a public host, or to localhost. A phone
+// cannot reach the mirror's localhost, and Google's "show a code, approve on
+// the phone" device flow does not allow Calendar scopes. So the redirect goes
+// to a static relay page (docs/oauth/index.html on GitHub Pages), which sends
+// the browser on to the mirror's LAN address carried in `state`. The same flow
+// works when signing in on the mirror's own screen (state then says localhost).
+// ---------------------------------------------------------------------------
+const os = require('os');
+const QRCode = require('qrcode');
+
+const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
+const GOOGLE_SCOPES = 'openid email https://www.googleapis.com/auth/calendar';
+const GOOGLE_REDIRECT_URI =
+  process.env.GOOGLE_REDIRECT_URI || 'https://deduplicate.github.io/smart_mirror/oauth/';
+const PENDING_TTL_MS = 15 * 60 * 1000;
+
+// nonce -> { phoneOrigin, at }. In memory: a restart just means "scan again".
+const pendingGoogle = new Map();
+
+function getGoogleCredentials(db) {
+  return {
+    clientId: (process.env.GOOGLE_CLIENT_ID || getConfigValue(db, 'googleClientId') || '').trim(),
+    clientSecret: (process.env.GOOGLE_CLIENT_SECRET || getConfigValue(db, 'googleClientSecret') || '').trim(),
+  };
+}
+
+/** The page's origin as a phone on the LAN can reach it: localhost -> this box's LAN IP. */
+function lanOrigin(origin) {
+  const url = new URL(origin);
+  if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    for (const nets of Object.values(os.networkInterfaces())) {
+      const net = (nets || []).find((n) => n.family === 'IPv4' && !n.internal);
+      if (net) {
+        url.hostname = net.address;
+        break;
+      }
+    }
+  }
+  return url.origin;
+}
+
+function googleAuthUrl(clientId, nonce, returnOrigin) {
+  const state = Buffer.from(JSON.stringify({ n: nonce, r: returnOrigin })).toString('base64url');
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: GOOGLE_REDIRECT_URI,
+    response_type: 'code',
+    scope: GOOGLE_SCOPES,
+    access_type: 'offline',
+    prompt: 'consent', // always hand back a refresh token, even on a re-link
+    state,
+  });
+  return `${GOOGLE_AUTH_ENDPOINT}?${params}`;
+}
+
+function getPending(nonce) {
+  for (const [key, p] of pendingGoogle) {
+    if (Date.now() - p.at > PENDING_TTL_MS) pendingGoogle.delete(key);
+  }
+  return pendingGoogle.get(nonce) || null;
+}
+
+async function refreshGoogleToken(db, email, logger) {
+  const row = getTokens(db, 'google', email);
+  if (!row || !row.refresh_token) throw new Error(`No refresh token for Google account ${email}`);
+  const { clientId, clientSecret } = getGoogleCredentials(db);
+
+  const res = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: row.refresh_token,
+      grant_type: 'refresh_token',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    const err = new Error(`Google token refresh failed (${res.status}): ${text.slice(0, 200)}`);
+    // Revoked, password changed, or a "Testing" consent screen's 7-day expiry.
+    if (text.includes('invalid_grant')) err.code = 'reauth';
+    throw err;
+  }
+  const data = await res.json();
+  storeTokens(db, 'google', email, {
+    access_token: data.access_token,
+    refresh_token: row.refresh_token,
+    expires_at: Date.now() + (data.expires_in || 3600) * 1000,
+  });
+  if (logger) logger.info('Refreshed Google token for %s', email);
+  return data.access_token;
+}
+
+async function getValidGoogleToken(db, email, logger) {
+  const row = getTokens(db, 'google', email);
+  if (!row) throw new Error(`Google account ${email} is not linked`);
+  if (!row.expires_at || Date.now() > row.expires_at - 5 * 60 * 1000) {
+    return refreshGoogleToken(db, email, logger);
+  }
+  return row.access_token;
+}
+
+// GET /api/auth/google/status
+router.get('/google/status', (req, res) => {
+  const db = req.app.locals.db;
+  const { clientId, clientSecret } = getGoogleCredentials(db);
+  res.json({
+    configured: Boolean(clientId && clientSecret),
+    redirectUri: GOOGLE_REDIRECT_URI,
+    accounts: getAccountsByProvider(db, 'google').map((a) => a.email),
+  });
+});
+
+// POST /api/auth/google/start  { origin } -> { qrSvg, phoneUrl, screenUrl }
+router.post('/google/start', async (req, res) => {
+  const db = req.app.locals.db;
+  const { clientId, clientSecret } = getGoogleCredentials(db);
+  if (!clientId || !clientSecret) {
+    return res.status(503).json({ error: 'Google Client ID and Secret are not set' });
+  }
+
+  let origin;
+  try {
+    const url = new URL(String(req.body?.origin || ''));
+    if (!/^https?:$/.test(url.protocol)) throw new Error();
+    origin = url.origin;
+  } catch {
+    return res.status(400).json({ error: 'origin must be the page URL' });
+  }
+
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const phoneOrigin = lanOrigin(origin);
+  getPending(''); // prunes expired entries
+  pendingGoogle.set(nonce, { phoneOrigin, at: Date.now() });
+
+  // The QR carries a short link back to the mirror, not Google's ~400-char
+  // URL, so it stays scannable off a screen.
+  const phoneUrl = `${phoneOrigin}/api/auth/google/go/${nonce}`;
+  res.json({
+    phoneUrl,
+    qrSvg: await QRCode.toString(phoneUrl, { type: 'svg', margin: 1 }),
+    screenUrl: googleAuthUrl(clientId, nonce, origin),
+  });
+});
+
+const GOOGLE_FAIL_TITLE = 'החיבור לגוגל נכשל';
+
+// GET /api/auth/google/go/:nonce — the QR target: bounce the phone to Google
+router.get('/google/go/:nonce', (req, res) => {
+  const pending = getPending(req.params.nonce);
+  if (!pending) {
+    return res.status(410).send(renderPopupResultPage({
+      success: false,
+      title: GOOGLE_FAIL_TITLE,
+      message: 'הקוד פג תוקף. צרו קוד חדש במראה.',
+    }));
+  }
+  res.redirect(googleAuthUrl(getGoogleCredentials(req.app.locals.db).clientId, req.params.nonce, pending.phoneOrigin));
+});
+
+// GET /api/auth/google/callback — reached via the relay page
+router.get('/google/callback', async (req, res) => {
+  const db = req.app.locals.db;
+  const logger = req.app.locals.logger;
+  const fail = (status, message) =>
+    res.status(status).send(renderPopupResultPage({ success: false, title: GOOGLE_FAIL_TITLE, message }));
+
+  let nonce = '';
+  try {
+    nonce = JSON.parse(Buffer.from(String(req.query.state || ''), 'base64url').toString()).n;
+  } catch { /* falls through to the expired check */ }
+  const pending = nonce ? getPending(nonce) : null;
+
+  if (req.query.error) {
+    logger.warn('Google OAuth error: %s', req.query.error);
+    return fail(400, String(req.query.error));
+  }
+  // Single-use and only for codes this mirror asked for (login CSRF).
+  if (!pending) return fail(400, 'הקוד פג תוקף. צרו קוד חדש במראה.');
+  pendingGoogle.delete(nonce);
+
+  try {
+    const { clientId, clientSecret } = getGoogleCredentials(db);
+    const tokenRes = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: String(req.query.code || ''),
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: GOOGLE_REDIRECT_URI,
+        grant_type: 'authorization_code',
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!tokenRes.ok) {
+      logger.error('Google token exchange failed: %s', await tokenRes.text());
+      return fail(502, 'החלפת קוד האישור בטוקן נכשלה');
+    }
+    const data = await tokenRes.json();
+    // Straight from Google's token endpoint over TLS, so the payload needs no signature check.
+    const email = JSON.parse(Buffer.from(data.id_token.split('.')[1], 'base64url').toString()).email;
+
+    storeTokens(db, 'google', email, {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token || getTokens(db, 'google', email)?.refresh_token,
+      expires_at: Date.now() + (data.expires_in || 3600) * 1000,
+    });
+    logger.info('Google account linked: %s', email);
+    const io = req.app.locals.io;
+    if (io) io.emit('auth:google:linked', { email });
+
+    res.send(renderPopupResultPage({
+      success: true,
+      title: 'חשבון Google חובר',
+      message: `${email} — אפשר לסגור את החלון`,
+    }));
+  } catch (err) {
+    logger.error('Google OAuth callback error: %s', err.message);
+    fail(500, 'שגיאת שרת פנימית');
+  }
+});
+
+// DELETE /api/auth/google/:email — unlink one account and drop its calendars
+router.delete('/google/:email', async (req, res) => {
+  const db = req.app.locals.db;
+  const email = req.params.email;
+  const row = getTokens(db, 'google', email);
+  if (row?.refresh_token) {
+    // Best effort: also remove the mirror from the account's "third-party access" list.
+    fetch(`${GOOGLE_REVOKE_ENDPOINT}?token=${encodeURIComponent(row.refresh_token)}`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => {});
+  }
+  // Its entries in the googleCalendars setting are skipped by /api/calendar/google
+  // from now on; the Settings screen prunes them.
+  db.prepare("DELETE FROM tokens WHERE provider = 'google' AND email = ?").run(email);
+
+  req.app.locals.logger.info('Google account unlinked: %s', email);
+  const io = req.app.locals.io;
+  if (io) {
+    io.emit('auth:google:unlinked', { email });
+    io.emit('calendar:updated');
+  }
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
 // Exports
 // ---------------------------------------------------------------------------
 module.exports = router;
@@ -456,3 +711,4 @@ module.exports.getValidSpotifyToken = getValidSpotifyToken;
 module.exports.getSpotifyCredentials = getSpotifyCredentials;
 module.exports.getAccountsByProvider = getAccountsByProvider;
 module.exports.refreshSpotifyToken = refreshSpotifyToken;
+module.exports.getValidGoogleToken = getValidGoogleToken;

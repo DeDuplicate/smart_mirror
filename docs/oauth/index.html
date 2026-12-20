@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<!--
+  Google sign-in relay for the Smart Mirror (served by GitHub Pages).
+  Google only redirects to https on a public host or to localhost, and a phone
+  cannot reach the mirror's localhost. Google sends the browser here; `state`
+  carries the mirror's LAN address ({"n": nonce, "r": origin}, base64url), and
+  this page forwards the whole query to that mirror's /api/auth/google/callback.
+  Only private-network targets are allowed, so it is not an open redirect.
+-->
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Smart Mirror</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #f4f5f7; color: #1a1c2e; margin: 0;
+         display: flex; align-items: center; justify-content: center; height: 100vh; text-align: center; }
+  p { max-width: 340px; padding: 24px; }
+</style>
+</head>
+<body>
+<p id="msg">מעביר למראה…</p>
+<script>
+  (function () {
+    var query = window.location.search;
+    var target = null;
+    try {
+      var state = new URLSearchParams(query).get('state') || '';
+      var json = atob(state.replace(/-/g, '+').replace(/_/g, '/'));
+      var url = new URL(JSON.parse(json).r);
+      var h = url.hostname;
+      var isPrivate =
+        h === 'localhost' || h === '[::1]' || /\.local$/.test(h) ||
+        /^(127|10)\.\d+\.\d+\.\d+$/.test(h) ||
+        /^192\.168\.\d+\.\d+$/.test(h) ||
+        /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h);
+      if (/^https?:$/.test(url.protocol) && isPrivate) target = url.origin;
+    } catch (e) { /* bad state: fall through to the message */ }
+
+    if (target) {
+      window.location.replace(target + '/api/auth/google/callback' + query);
+    } else {
+      document.getElementById('msg').textContent =
+        'הקישור לא תקין. התחילו את החיבור מחדש מההגדרות של המראה.';
+    }
+  })();
+</script>
+</body>
+</html>

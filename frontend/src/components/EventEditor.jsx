@@ -235,6 +235,16 @@ export default function EventEditor({ event, defaults, onSave, onDelete, onClose
   const [color, setColor] = useState(normalizeCalendarColor(event?.color || 'mint'));
   const [keyboardTarget, setKeyboardTarget] = useState(null);
 
+  // Where a NEW event is saved: the mirror itself, or a writable Google calendar
+  // shown on it ("<account>|<calendarId>"). An existing event stays where it is.
+  const settings = useStore((s) => s.settings);
+  const targets = (Array.isArray(settings.googleCalendars) ? settings.googleCalendars : [])
+    .filter((c) => c.writable)
+    .map((c) => ({ value: `${c.account}|${c.id}`, label: c.name }));
+  const [target, setTarget] = useState(() =>
+    targets.some((o) => o.value === settings.googleDefaultCalendar) ? settings.googleDefaultCalendar : 'local'
+  );
+
   const handleKeyboardInput = useCallback((char) => {
     if (keyboardTarget === 'title') setTitle((prev) => prev + char);
     else if (keyboardTarget === 'location') setLocation((prev) => prev + char);
@@ -284,8 +294,9 @@ export default function EventEditor({ event, defaults, onSave, onDelete, onClose
       start,
       end,
       color,
+      ...(isNew ? { calendar: target } : {}),
     });
-  }, [title, location, description, allDay, startDate, endDate, startTime, endTime, color, saving, onSave]);
+  }, [title, location, description, allDay, startDate, endDate, startTime, endTime, color, saving, onSave, isNew, target]);
 
   const handleDelete = useCallback(() => {
     if (!onDelete) return;
@@ -437,6 +448,26 @@ export default function EventEditor({ event, defaults, onSave, onDelete, onClose
                 />
               </div>
             </>
+          )}
+
+          {isNew && targets.length > 0 && (
+            <div>
+              <label className="block text-sm font-semibold text-tp mb-3">{t.calendar.saveTo}</label>
+              <div className="flex flex-wrap gap-2">
+                {[{ value: 'local', label: t.calendar.localCalendar }, ...targets].map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    onClick={() => setTarget(o.value)}
+                    className={`min-h-[56px] px-4 rounded-xl border text-sm font-medium
+                                transition-all duration-[var(--dur-fast)]
+                                ${target === o.value ? 'border-acc bg-acc/10 text-acc' : 'border-bd bg-s2 text-ts'}`}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
 
           <div>

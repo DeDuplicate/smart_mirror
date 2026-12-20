@@ -178,26 +178,20 @@ export default function useCalendar(rangeStart, rangeEnd) {
       source: ev.source || fallbackSource,
     });
 
-    let icsEvents = [];
-    let localEvents = [];
+    const merged = [];
 
     try {
-      const [icsRes, localRes] = await Promise.all([
-        fetch(`/api/calendar/ics?start=${start}&end=${end}`, { signal: controller.signal }),
-        fetch(`/api/calendar/events?start=${start}&end=${end}`, { signal: controller.signal }),
-      ]);
-
-      if (icsRes.ok) {
-        const data = await icsRes.json();
-        if (data?.events?.length) {
-          icsEvents = data.events.map((ev) => normalize(ev, 'ics'));
-        }
-      }
-      if (localRes.ok) {
-        const data = await localRes.json();
-        if (data?.events?.length) {
-          localEvents = data.events.map((ev) => normalize(ev, 'local'));
-        }
+      const sources = ['ics', 'google', 'events'];
+      const responses = await Promise.all(
+        sources.map((path) =>
+          fetch(`/api/calendar/${path}?start=${start}&end=${end}`, { signal: controller.signal })
+        )
+      );
+      for (let i = 0; i < responses.length; i++) {
+        if (!responses[i].ok) continue;
+        const data = await responses[i].json();
+        const fallbackSource = sources[i] === 'events' ? 'local' : sources[i];
+        merged.push(...(data?.events || []).map((ev) => normalize(ev, fallbackSource)));
       }
     } catch (err) {
       if (err?.name === 'AbortError') return;
@@ -205,7 +199,7 @@ export default function useCalendar(rangeStart, rangeEnd) {
 
     if (requestId !== requestIdRef.current) return;
 
-    const merged = [...icsEvents, ...localEvents].sort(
+    merged.sort(
       (a, b) => new Date(a.start) - new Date(b.start)
     );
     setEvents(merged);

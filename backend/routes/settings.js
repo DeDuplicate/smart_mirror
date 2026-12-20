@@ -20,7 +20,7 @@ function applyHomeAssistantEnv(updates) {
 // or broadcast, and an empty value on the way in means "keep the one I have".
 // spotifyClientSecret was being handed to every LAN client by GET /api/settings
 // until it joined this list; nothing in the UI reads it back, only auth.js does.
-const SECRET_SETTINGS = ['haToken', 'immichApiKey', 'spotifyClientSecret'];
+const SECRET_SETTINGS = ['haToken', 'immichApiKey', 'spotifyClientSecret', 'googleClientSecret'];
 
 function isSecretSetting(key) {
   return SECRET_SETTINGS.includes(key);

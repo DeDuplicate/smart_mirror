@@ -11,7 +11,7 @@ Smart Mirror Display — a touch-enabled family dashboard running on Raspberry P
 - **Frontend:** React 18 + Vite, Tailwind CSS v3 (logical properties), Zustand for state, Socket.io for real-time
 - **Backend:** Node.js + Express, SQLite (better-sqlite3), PM2 for process management
 - **Kiosk:** Chromium `--kiosk` on Raspberry Pi OS Bookworm 64-bit
-- **External APIs:** Google Calendar/Tasks (OAuth 2.0), Home Assistant (REST + WebSocket), Open-Meteo + IMS weather, YouTube (IFrame Player + search), Hebcal (Jewish holidays), Ynet/Channel 14 RSS
+- **External APIs:** Google Calendar (OAuth 2.0, two-way; sign-in redirects via the GitHub Pages relay `docs/oauth/`) or iCal feeds, Home Assistant (REST + WebSocket), Open-Meteo + IMS weather, YouTube (IFrame Player + search), Hebcal (Jewish holidays), Ynet/Channel 14 RSS
 
 ## Build & Run Commands
 
@@ -97,8 +97,8 @@ TopBar, TabBar, WeatherIcon (animated SVG), WeatherPopup, BrightnessPopup, WifiP
 
 | Route | Purpose |
 |-------|---------|
-| `/api/auth/*` | Google + Spotify OAuth flows |
-| `/api/calendar/*` | Google Calendar events |
+| `/api/auth/*` | Google (QR/phone sign-in) + Spotify OAuth flows |
+| `/api/calendar/*` | iCal feeds, Google Calendar (read + write), local events; `g:` event ids route edits to Google |
 | `/api/tasks/*` | Google Tasks CRUD |
 | `/api/weather` | Open-Meteo + IMS weather |
 | `/api/ha/*` | HA states, services, todo, remote, weather entity |

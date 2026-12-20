@@ -868,6 +868,267 @@ function IcsCalendarSection() {
   );
 }
 
+// ─── Section: Google Calendar (two-way sync) ────────────────────────────────
+// The googleCalendars setting ([{ account, id, name, color, writable }]) is what
+// the mirror shows; googleDefaultCalendar ("<account>|<id>", '' = local) is where
+// new events go. Sign-in: a QR for a phone, or this screen (see routes/auth.js).
+
+function GoogleCalendarSection() {
+  const { settings, updateSettings } = useSettings();
+  const { setSettings } = useStore();
+  const addToast = useStore((s) => s.addToast);
+  const showConfirm = useStore((s) => s.showConfirm);
+  const g = t.googleCalendar;
+
+  const [status, setStatus] = useState(null); // { configured, redirectUri, accounts }
+  const [lists, setLists] = useState([]); // [{ email, calendars, error, needsReconnect }]
+  const [clientId, setClientId] = useState('');
+  const [clientSecret, setClientSecret] = useState('');
+  const [editKeys, setEditKeys] = useState(false);
+  const [connect, setConnect] = useState(null); // { qrSvg, phoneUrl, screenUrl } while the QR is up
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const st = await fetchApi('/api/auth/google/status');
+      setStatus(st);
+      const data = st.accounts.length ? await fetchApi('/api/calendar/google/calendars') : null;
+      setLists(data?.accounts || []);
+    } catch {
+      setStatus((s) => s || { configured: false, redirectUri: '', accounts: [] });
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  // A phone (or this screen) finished signing in.
+  useEffect(() => {
+    const s = getSocket();
+    const onLinked = ({ email }) => {
+      setConnect(null);
+      addToast('success', g.linked.replace('{email}', email));
+      load();
+    };
+    s.on('auth:google:linked', onLinked);
+    return () => s.off('auth:google:linked', onLinked);
+  }, [addToast, load, g]);
+
+  const selected = Array.isArray(settings.googleCalendars) ? settings.googleCalendars : [];
+  const writable = selected.filter((c) => c.writable);
+
+  const saveCalendars = (next) => {
+    const patch = { googleCalendars: next };
+    // The default for new events must stay one of the shown, writable calendars.
+    const def = settings.googleDefaultCalendar || '';
+    if (def && !next.some((c) => c.writable && `${c.account}|${c.id}` === def)) patch.googleDefaultCalendar = '';
+    setSettings(patch);
+    updateSettings(patch);
+  };
+
+  const saveKeys = async () => {
+    setBusy(true);
+    const ok = await updateSettings({ googleClientId: clientId.trim(), googleClientSecret: clientSecret.trim() });
+    setBusy(false);
+    if (!ok) return addToast('error', t.settings.settingsSaveFailed);
+    setClientSecret('');
+    setEditKeys(false);
+    load();
+  };
+
+  const startConnect = async () => {
+    setBusy(true);
+    try {
+      const data = await fetchApi('/api/auth/google/start', {
+        method: 'POST',
+        body: JSON.stringify({ origin: window.location.origin }),
+      });
+      // A phone signs in right here; the mirror shows a QR for one.
+      if (IS_PHONE) window.location.assign(data.screenUrl);
+      else setConnect(data);
+    } catch (err) {
+      addToast('error', apiErrorText(err, g.startFailed));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlink = (email) =>
+    showConfirm({
+      title: g.disconnectTitle,
+      message: g.disconnectMessage.replace('{email}', email),
+      onConfirm: async () => {
+        try {
+          await fetchApi(`/api/auth/google/${encodeURIComponent(email)}`, { method: 'DELETE' });
+          saveCalendars(selected.filter((c) => c.account !== email));
+        } catch (err) {
+          addToast('error', apiErrorText(err, t.settings.settingsSaveFailed));
+        }
+        load();
+      },
+    });
+
+  const toggleCalendar = (email, cal, entry) =>
+    saveCalendars(
+      entry
+        ? selected.filter((c) => c !== entry)
+        : [...selected, {
+            account: email,
+            id: cal.id,
+            name: cal.name,
+            color: ICS_COLOR_OPTIONS[selected.length % ICS_COLOR_OPTIONS.length].value,
+            writable: cal.writable,
+          }]
+    );
+
+  if (!status) return null;
+  const showKeys = !status.configured || editKeys;
+
+  return (
+    <Section title={g.title}>
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-ts leading-relaxed">{g.intro}</p>
+
+        {showKeys && (
+          <div className="flex flex-col gap-3 p-4 bg-s2 border border-bd rounded-xl">
+            <ol className="list-decimal ps-5 text-sm text-ts leading-relaxed flex flex-col gap-1">
+              {g.steps.map((step) => <li key={step}>{step}</li>)}
+            </ol>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium text-ts">{g.redirectUri}</span>
+              <code className="bg-bg border border-bd rounded-xl px-4 py-3 text-sm text-tp break-all select-all" dir="ltr">
+                {status.redirectUri}
+              </code>
+            </div>
+            <InputRow
+              label={g.clientId}
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              placeholder="….apps.googleusercontent.com"
+              dir="ltr"
+            />
+            <InputRow
+              label={g.clientSecret}
+              type="password"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+              placeholder={settings.googleClientSecretSet ? '••••••••' : 'GOCSPX-…'}
+              dir="ltr"
+            />
+            <Btn
+              variant="primary"
+              icon={busy ? <Spinner /> : <SaveIcon />}
+              onClick={saveKeys}
+              disabled={busy || !clientId.trim() || (!clientSecret.trim() && !settings.googleClientSecretSet)}
+            >
+              {t.common.save}
+            </Btn>
+          </div>
+        )}
+
+        {status.configured && (
+          <>
+            {lists.map((acc) => (
+              <div key={acc.email} className="flex flex-col gap-2 border-t border-bd pt-3">
+                <div className="flex items-center gap-3">
+                  <span className="flex-1 min-w-0 text-base font-medium text-tp truncate" dir="ltr">{acc.email}</span>
+                  <Btn variant="danger" icon={<TrashIcon />} onClick={() => unlink(acc.email)}>{g.disconnect}</Btn>
+                </div>
+                {acc.error && (
+                  <p className="text-sm text-red-500">{acc.needsReconnect ? g.needsReconnect : g.listFailed}</p>
+                )}
+                {acc.calendars.map((cal) => {
+                  const entry = selected.find((c) => c.account === acc.email && c.id === cal.id);
+                  return (
+                    <div
+                      key={cal.id}
+                      className={`flex items-center gap-3 rounded-xl border px-4 ph:flex-wrap ph:py-2
+                                  ${entry ? 'bg-acc/10 border-acc' : 'bg-s2 border-bd'}`}
+                    >
+                      <label className="flex-1 min-w-0 flex items-center gap-3 min-h-[56px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="w-6 h-6 shrink-0 accent-[var(--acc)]"
+                          checked={!!entry}
+                          onChange={() => toggleCalendar(acc.email, cal, entry)}
+                        />
+                        <span className="text-base text-tp truncate">{cal.name}</span>
+                        {!cal.writable && <span className="text-xs text-tm shrink-0">{g.readOnly}</span>}
+                      </label>
+                      {entry && (
+                        <div className="flex gap-1.5 shrink-0">
+                          {ICS_COLOR_OPTIONS.map((c) => (
+                            <button
+                              key={c.value}
+                              title={c.label}
+                              onClick={() => saveCalendars(selected.map((x) => (x === entry ? { ...x, color: c.value } : x)))}
+                              className={`w-14 h-14 rounded-full border-2 transition-all duration-150
+                                          ${entry.color === c.value ? 'border-[var(--tp)] scale-110' : 'border-transparent opacity-60'}`}
+                              style={{ backgroundColor: c.hex }}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+
+            {writable.length > 0 && (
+              <SelectRow
+                label={g.defaultTarget}
+                value={settings.googleDefaultCalendar || ''}
+                onChange={(e) => {
+                  setSettings({ googleDefaultCalendar: e.target.value });
+                  updateSettings({ googleDefaultCalendar: e.target.value });
+                }}
+                options={[
+                  { value: '', label: t.calendar.localCalendar },
+                  ...writable.map((c) => ({ value: `${c.account}|${c.id}`, label: c.name })),
+                ]}
+              />
+            )}
+            {selected.length > 0 && <p className="text-sm text-tm">{g.syncHint}</p>}
+
+            <div className="flex gap-2 flex-wrap">
+              <Btn variant="primary" icon={busy ? <Spinner /> : <LinkIcon />} onClick={startConnect} disabled={busy}>
+                {status.accounts.length ? g.addAccount : g.connect}
+              </Btn>
+              {!editKeys && (
+                <Btn onClick={() => { setClientId(settings.googleClientId || ''); setEditKeys(true); }}>
+                  {g.editKeys}
+                </Btn>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {connect && (
+        <div className="fixed inset-0 z-[45] flex items-center justify-center" style={{ direction: 'rtl' }}>
+          <div className="absolute inset-0 bg-black/50" onClick={() => setConnect(null)} />
+          <div
+            className="relative bg-surf rounded-2xl shadow-modal p-8 flex flex-col items-center gap-4 text-center"
+            style={{ width: 460, maxWidth: '90vw', animation: 'popupIn var(--dur-normal) var(--ease-out) forwards' }}
+          >
+            <h3 className="text-xl font-semibold text-tp">{g.scanTitle}</h3>
+            <img
+              alt={connect.phoneUrl}
+              className="w-64 h-64 bg-white rounded-xl p-2"
+              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(connect.qrSvg)}`}
+            />
+            <p className="text-sm text-ts leading-relaxed">{g.scanHint}</p>
+            <div className="flex gap-2">
+              <Btn onClick={() => window.location.assign(connect.screenUrl)}>{g.signInHere}</Btn>
+              <Btn onClick={() => setConnect(null)}>{t.common.cancel}</Btn>
+            </div>
+          </div>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 // ─── Section: Home Assistant ─────────────────────────────────────────────────
 
 function HomeAssistantSection() {
@@ -3846,8 +4107,9 @@ export default function SettingsPage() {
           frame, Immich, touch), Wi-Fi 166, Bluetooth 166, Sonos 292, Alarms 220,
           Stars 514 (two kids; ~230 more per child) = ~5850; the left is Family
           555, Tasks 228, School 797, Home Assistant
-          362, Cameras 995, News 710, iCal 965, System 336, Logs 444, About 313
-          = ~5700. They were 7160 vs 3890, which left the whole lower left of the
+          362, Cameras 995, News 710, Google ~560 (one account, two calendars;
+          ~900 while its setup steps show), iCal 965, System 336, Logs 444,
+          About 313 = ~6250. They were 7160 vs 3890, which left the whole lower left of the
           screen empty. Re-measure after adding a big section: a CSS multi-column
           layout would balance itself, but it reflows sections between columns
           whenever one grows, which moves buttons under a finger. */}
@@ -3872,6 +4134,7 @@ export default function SettingsPage() {
           <HomeAssistantSection />
           <CamerasSection />
           <NewsSection />
+          <GoogleCalendarSection />
           <IcsCalendarSection />
           <SystemSection />
           <LogViewerSection />
